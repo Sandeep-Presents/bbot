@@ -736,6 +736,101 @@ class TestWaybackGarbageUrlLength(ModuleTestBase):
         )
 
 
+class TestWaybackCrawlLoop(ModuleTestBase):
+    """URLs that use names recurring at deeper and deeper levels below a folder are dropped, however deep each branch of
+    the loop goes, and the folder a loop starts from is emitted in their place. Pages that use none of those names are
+    kept, and so are pages outside that folder and trees that reuse names at a fixed level."""
+
+    module_name = "wayback"
+    modules_overrides = ["wayback"]
+    targets = ["blacklanternsecurity.com"]
+    config_overrides = {"modules": {"wayback": {"urls": True}}}
+
+    base_url = "https://blacklanternsecurity.com"
+    # the folder each loop starts from, and how many levels it runs to
+    loop_depths = {"/catalog/browse/deep": 10, "/catalog/browse/shallow": 6}
+    kept_paths = [
+        "/catalog/browse",
+        "/catalog/sale",
+        # pages beside the loops that share a name with them
+        "/catalog/north",
+        "/catalog/browse/north",
+        # pages that use two of the loops' names without repeating one
+        "/catalog/north/stores/east",
+        "/catalog/directions/north/east",
+        # a language mirror
+        "/en/about",
+        "/fr/about",
+        "/de/about",
+        "/en/careers",
+        "/fr/careers",
+        "/de/careers",
+        # filters that can come in either order
+        "/jobs/search/sales",
+        "/jobs/search/sales/remote",
+        "/jobs/search/remote/sales",
+        "/news/feed",
+        "/news/feed/feed",
+        "/docs/guide/install",
+        "/docs/guide/upgrade",
+    ]
+
+    async def setup_after_prep(self, module_test):
+        # the same names recur at every level of each loop
+        names = ["north", "east", "south", "west"]
+        self.loop_urls = [
+            f"{self.base_url}{folder}/" + "/".join(names[(i + r) % 4] for i in range(depth))
+            for folder, max_depth in self.loop_depths.items()
+            for depth in range(1, max_depth + 1)
+            for r in range(4)
+        ]
+        self.kept_urls = [f"{self.base_url}{path}" for path in self.kept_paths]
+        module_test.blasthttp_mock.add_response(
+            url="http://web.archive.org/cdx/search/cdx?url=blacklanternsecurity.com&matchType=domain&output=json&fl=original&collapse=original&limit=100000&filter=!statuscode:404&filter=!statuscode:301&filter=!statuscode:302&filter=!mimetype:image/.*&filter=!mimetype:text/css&filter=!mimetype:warc/revisit",
+            json=[["original"]] + [[url] for url in self.loop_urls + self.kept_urls],
+        )
+        module_test.blasthttp_mock.add_response(url=f"{self.base_url}/", text="alive")
+
+    def check(self, module_test, events):
+        emitted = {e.url for e in events if e.type == "URL_UNVERIFIED"}
+        leaked = [url for url in self.loop_urls if url in emitted]
+        assert not leaked, f"Expected no URLs under the crawl loop, got: {leaked}"
+        missing = [url for url in self.kept_urls if url not in emitted]
+        assert not missing, f"Expected every URL outside the crawl loop, missing: {missing}"
+        # the folder a loop starts from is added only when the archive doesn't list it
+        for folder in self.loop_depths:
+            added = f"{self.base_url}{folder}/" in emitted
+            assert added == (folder not in self.kept_paths), f"Wrong handling of the loop's own folder {folder}/"
+
+
+class TestWaybackCrawlLoopSmallHost(TestWaybackCrawlLoop):
+    """When a loop makes up most of a host's archived URLs, pages outside the folder the loop starts from are kept."""
+
+    loop_depths = {"/search/x": 10}
+    kept_paths = ["/search/x", "/offices/north", "/offices/north/east", "/about/team", "/contact/sales"]
+
+
+class TestWaybackCrawlLoopOnlyHost(TestWaybackCrawlLoop):
+    """A host whose archived URLs all run through a crawl loop still gets the folder the loop starts from, here its
+    root."""
+
+    base_url = "https://search.blacklanternsecurity.com"
+    loop_depths = {"": 10}
+    kept_paths = []
+
+
+class TestWaybackCrawlLoopHostname(TestWaybackCrawlLoopOnlyHost):
+    """Without the urls option only hostnames are emitted, and a subdomain whose archived URLs all run through a crawl
+    loop is still reported."""
+
+    config_overrides = {}
+
+    def check(self, module_test, events):
+        assert any(e.data == "search.blacklanternsecurity.com" for e in events), (
+            "Expected the subdomain whose archived URLs are all under a crawl loop"
+        )
+
+
 class TestWaybackJunkUrlFilter(ModuleTestBase):
     """Bot-manager-style randomized URLs should be filtered by the built-in YARA junk rules."""
 
